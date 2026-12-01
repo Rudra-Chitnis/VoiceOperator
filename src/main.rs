@@ -1,4 +1,4 @@
-mod commands;
+﻿mod commands;
 mod context;
 mod executor;
 mod parser;
@@ -7,7 +7,7 @@ mod audio;
 mod speech;
 mod intent_bridge;
 mod discovery;
-
+mod file_search;
 use context::SessionContext;
 use intent_bridge::IntentBridge;
 use std::io::{self, Write};

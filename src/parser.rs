@@ -1,4 +1,4 @@
-use crate::commands::{Application, Intent};
+﻿use crate::commands::{Application, Intent};
 use crate::discovery::AppCatalog;
 use crate::registry::find_action;
 
@@ -32,6 +32,47 @@ pub fn parse_command(input: &str, catalog: &AppCatalog) -> Option<Intent> {
             "help" => return Some(Intent::ShowHelp),
             "exit" => return Some(Intent::Shutdown),
             _ => {}
+        }
+    }
+
+    // File search commands.
+    let search_prefixes = [
+        "search for files named ",
+        "search for file named ",
+        "search my files for ",
+        "search files for ",
+        "search for ",
+        "find files named ",
+        "find a file called ",
+        "find file called ",
+        "find files matching ",
+        "find files for ",
+        "find file ",
+        "find files ",
+        "find ",
+        "locate file ",
+        "locate ",
+    ];
+
+    for prefix in search_prefixes {
+        if normalized.starts_with(prefix) {
+            let query = trimmed[prefix.len()..].trim();
+
+            if !query.is_empty() {
+                let query = query.trim_matches(['"', '\'']).trim();
+
+                if !query.is_empty() {
+                    let pattern = if query.contains('*') || query.contains('?') {
+                        query.to_string()
+                    } else {
+                        format!("*{query}*")
+                    };
+
+                    return Some(Intent::SearchFiles {
+                        query: pattern,
+                    });
+                }
+            }
         }
     }
 
@@ -112,6 +153,26 @@ mod tests {
                 target: "chrome.exe".into(),
             },
         ])
+    }
+
+    #[test]
+    fn parses_file_search_commands() {
+        let catalog = test_catalog();
+
+        for (command, expected) in [
+            ("search for roadmap", "*roadmap*"),
+            ("search for report.pdf", "*report.pdf*"),
+            ("find files named roadmap", "*roadmap*"),
+            ("find a file called VoiceOperator", "*VoiceOperator*"),
+            ("search my files for *.pdf", "*.pdf"),
+        ] {
+            match parse_command(command, &catalog) {
+                Some(Intent::SearchFiles { query }) => {
+                    assert_eq!(query, expected);
+                }
+                _ => panic!("File-search command was not parsed: {command}"),
+            }
+        }
     }
 
     #[test]

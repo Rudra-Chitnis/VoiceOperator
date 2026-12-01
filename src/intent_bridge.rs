@@ -1,4 +1,4 @@
-use crate::commands::{Application, Intent};
+﻿use crate::commands::{Application, Intent};
 use crate::discovery::AppCatalog;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -129,6 +129,17 @@ impl IntentBridge {
                 resolve_application(text, catalog)
             }
 
+            "search_files" => {
+                let query = extract_file_search_query(text);
+
+                if query.is_empty() {
+                    println!("No file search query was provided.");
+                    return Ok(None);
+                }
+
+                Ok(Some(Intent::SearchFiles { query }))
+            }
+
             _ => Err(format!(
                 "Unknown intent received from bridge: {intent_id}"
             )),
@@ -138,10 +149,10 @@ impl IntentBridge {
 
 
 // --------------------------------------------------
-// Dynamic application resolution
+// File search query extraction
 // --------------------------------------------------
 
-fn extract_application_query(text: &str) -> String {
+fn extract_file_search_query(text: &str) -> String {
     let mut query = text.trim().to_string();
 
     let prefixes = [
@@ -149,12 +160,26 @@ fn extract_application_query(text: &str) -> String {
         "can you ",
         "could you ",
         "would you ",
-        "open ",
-        "launch ",
-        "start ",
+        "search for files named ",
+        "search for file named ",
+        "search my files for ",
+        "search files for ",
+        "search for ",
+        "find files named ",
+        "find a file called ",
+        "find file called ",
+        "find files matching ",
+        "find files for ",
+        "find file ",
+        "find files ",
+        "find a file ",
+        "find the file ",
+        "find ",
+        "locate file ",
+        "locate the file ",
+        "locate ",
     ];
 
-    // Remove polite prefixes and launch verbs repeatedly.
     loop {
         let lower = query.to_lowercase();
         let mut changed = false;
@@ -173,15 +198,109 @@ fn extract_application_query(text: &str) -> String {
     }
 
     query = query
-        .trim_matches(|c: char| {
-            c.is_ascii_punctuation()
-        })
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`')
+        .trim()
+        .to_string();
+
+    // Remove trailing sentence punctuation.
+    query = query
+        .trim_end_matches(|c: char| c == '.' || c == ',' || c == '!' || c == '?')
+        .trim()
+        .to_string();
+
+    // Convert spoken "dot" into a period.
+    query = query.replace(" dot ", ".");
+
+    // Normalize common extensions spelled out by speech recognition.
+    let spoken_extensions = [
+        ("d o c x", "docx"),
+        ("d o c", "doc"),
+        ("p d f", "pdf"),
+        ("x l s x", "xlsx"),
+        ("x l s", "xls"),
+        ("p p t x", "pptx"),
+        ("p p t", "ppt"),
+        ("t x t", "txt"),
+        ("c s v", "csv"),
+        ("j p g", "jpg"),
+        ("p n g", "png"),
+    ];
+
+    for (spoken, written) in spoken_extensions {
+        query = query.replace(spoken, written);
+    }
+
+    let lower = query.to_lowercase();
+
+    // Interpret common spoken file-type searches.
+    if lower == "pdf files" || lower == "pdf file" {
+        return "*.pdf".to_string();
+    }
+
+    if lower == "word files" || lower == "word documents" {
+        return "*.doc*".to_string();
+    }
+
+    if lower == "excel files" || lower == "excel documents" {
+        return "*.xls*".to_string();
+    }
+
+    if lower == "powerpoint files" || lower == "powerpoint documents" {
+        return "*.ppt*".to_string();
+    }
+
+    if query.is_empty() {
+        return query;
+    }
+
+    if query.contains('*') || query.contains('?') {
+        query
+    } else {
+        format!("*{query}*")
+    }
+}
+
+// --------------------------------------------------
+// Dynamic application resolution
+// --------------------------------------------------
+
+fn extract_application_query(text: &str) -> String {
+    let mut query = text.trim().to_string();
+
+    let prefixes = [
+        "please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "open ",
+        "launch ",
+        "start ",
+    ];
+
+    loop {
+        let lower = query.to_lowercase();
+        let mut changed = false;
+
+        for prefix in prefixes {
+            if lower.starts_with(prefix) {
+                query = query[prefix.len()..].trim().to_string();
+                changed = true;
+                break;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    query = query
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`')
         .trim()
         .to_string();
 
     query
 }
-
 
 fn resolve_application(
     text: &str,
@@ -373,4 +492,58 @@ mod tests {
 
         assert!(result.is_none());
     }
+
+    #[test]
+    fn extracts_file_search_query() {
+        assert_eq!(
+            extract_file_search_query("Find a file called VoiceOperator roadmap"),
+            "*VoiceOperator roadmap*"
+        );
+
+        assert_eq!(
+            extract_file_search_query("Search my files for roadmap"),
+            "*roadmap*"
+        );
+
+        assert_eq!(
+            extract_file_search_query("Search my files for roadmap."),
+            "*roadmap*"
+        );
+
+        assert_eq!(
+            extract_file_search_query("Find PDF files"),
+            "*.pdf"
+        );
+
+        assert_eq!(
+            extract_file_search_query("Search my files for *.pdf"),
+            "*.pdf"
+        );
+
+        assert_eq!(
+            extract_file_search_query("Locate file report.docx"),
+            "*report.docx*"
+        );
+
+        assert_eq!(
+            extract_file_search_query("Locate file report dot docs"),
+            "*report.docs*"
+        );
+
+        assert_eq!(
+            extract_file_search_query("Find the file report dot d o c x"),
+            "*report.docx*"
+        );
+
+        assert_eq!(
+            extract_file_search_query("Find a file called notes dot p d f"),
+            "*notes.pdf*"
+        );
+    }
 }
+
+
+
+
+
+

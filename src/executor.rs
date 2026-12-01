@@ -1,5 +1,4 @@
-
-use crate::commands::{Application, Intent};
+﻿use crate::commands::{Application, Intent};
 use crate::context::SessionContext;
 use crate::registry::ACTION_REGISTRY;
 
@@ -18,6 +17,7 @@ pub fn print_help() {
     println!("  {:<22} Open a folder by path", "open <path>");
     println!("  {:<22} Open a folder by path", "open folder <path>");
     println!("  {:<22} Launch a discovered application", "launch <app name>");
+    println!("  {:<22} Search for files", "search for <file name>");
     println!();
 }
 
@@ -90,6 +90,19 @@ pub fn execute_intent(
                     println!("Launched {name}.");
                 }
                 Err(error) => println!("{error}"),
+            }
+        }
+
+        Intent::SearchFiles { query } => {
+            println!("Searching for: {query}");
+
+            match crate::file_search::search_files(&query, 10) {
+                Ok(results) => {
+                    crate::file_search::print_results(&results);
+                }
+                Err(error) => {
+                    println!("File search failed: {error}");
+                }
             }
         }
 

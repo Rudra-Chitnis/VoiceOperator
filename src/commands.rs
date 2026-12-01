@@ -1,4 +1,4 @@
-#[derive(Debug)]
+﻿#[derive(Debug)]
 pub enum Intent {
     LaunchApplication {
         application: Application,
@@ -7,6 +7,10 @@ pub enum Intent {
     LaunchDiscoveredApp {
         name: String,
         target: String,
+    },
+
+    SearchFiles {
+        query: String,
     },
 
     OpenPath {
