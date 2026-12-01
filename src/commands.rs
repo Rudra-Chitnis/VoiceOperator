@@ -1,21 +1,14 @@
-﻿#[derive(Debug)]
+use crate::discovery::DiscoveredApp;
+
+#[derive(Debug)]
 pub enum Intent {
-    LaunchApplication {
-        application: Application,
-    },
+    LaunchApplication { application: Application },
 
-    LaunchDiscoveredApp {
-        name: String,
-        target: String,
-    },
+    LaunchDiscoveredApp { app: DiscoveredApp },
 
-    SearchFiles {
-        query: String,
-    },
+    SearchFiles { query: String },
 
-    OpenPath {
-        path: String,
-    },
+    OpenPath { path: String },
 
     ReopenLastPath,
 

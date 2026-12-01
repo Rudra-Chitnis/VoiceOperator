@@ -1,8 +1,9 @@
-﻿use crate::commands::{Application, Intent};
+use crate::commands::{Application, Intent};
 use crate::context::SessionContext;
+use crate::discovery::{DiscoveredApp, LaunchType};
 use crate::registry::ACTION_REGISTRY;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn print_help() {
@@ -16,7 +17,10 @@ pub fn print_help() {
     println!("  {:<22} Open a folder by path", "go to <path>");
     println!("  {:<22} Open a folder by path", "open <path>");
     println!("  {:<22} Open a folder by path", "open folder <path>");
-    println!("  {:<22} Launch a discovered application", "launch <app name>");
+    println!(
+        "  {:<22} Launch a discovered application",
+        "launch <app name>"
+    );
     println!("  {:<22} Search for files", "search for <file name>");
     println!();
 }
@@ -34,64 +38,54 @@ fn launch_application(application: Application) -> Result<(), String> {
         .map_err(|e| format!("Failed to launch {executable}: {e}"))
 }
 
-fn launch_discovered_app(name: &str, target: &str) -> Result<(), String> {
-    let target_path = Path::new(target);
-
-    // Only permit executable targets for this milestone.
-    if let Some(extension) = target_path.extension() {
-        if !extension.to_string_lossy().eq_ignore_ascii_case("exe") {
-            return Err(format!(
-                "Refusing to launch non-executable target for {name}: {target}"
-            ));
+fn launch_discovered_app(app: &DiscoveredApp) -> Result<(), String> {
+    crate::discovery::validate_launch_target(app)?;
+    match app.launch_type {
+        LaunchType::Executable => Command::new(Path::new(&app.target))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch {}: {e}", app.name)),
+        LaunchType::Aumid => {
+            let id = app.app_id.as_deref().unwrap_or(&app.target);
+            let explorer = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                .join("explorer.exe");
+            if !explorer.is_file() {
+                return Err("Windows Explorer executable was not found".to_string());
+            }
+            Command::new(explorer)
+                .arg(format!("shell:AppsFolder\\{id}"))
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Failed to launch registered application {}: {e}", app.name))
         }
-    } else {
-        return Err(format!(
-            "Target has no executable extension for {name}: {target}"
-        ));
     }
-
-    // If this is an explicit filesystem path, ensure it exists.
-    if target_path.components().count() > 1 && !target_path.exists() {
-        return Err(format!("Application target does not exist: {target}"));
-    }
-
-    Command::new(target)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to launch {name} ({target}): {e}"))
 }
-
-pub fn execute_intent(
-    intent: Intent,
-    context: &mut SessionContext,
-) -> bool {
+pub fn execute_intent(intent: Intent, context: &mut SessionContext) -> bool {
     match intent {
-        Intent::LaunchApplication { application } => {
-            match launch_application(application) {
-                Ok(()) => {
-                    let name = match application {
-                        Application::Notepad => "Notepad",
-                        Application::Explorer => "File Explorer",
-                        Application::Calculator => "Calculator",
-                    };
+        Intent::LaunchApplication { application } => match launch_application(application) {
+            Ok(()) => {
+                let name = match application {
+                    Application::Notepad => "Notepad",
+                    Application::Explorer => "File Explorer",
+                    Application::Calculator => "Calculator",
+                };
 
-                    context.remember_application(name.to_string());
-                    println!("Launched {name}.");
-                }
-
-                Err(error) => println!("{error}"),
+                context.remember_application(name.to_string());
+                println!("Launched {name}.");
             }
-        }
 
-        Intent::LaunchDiscoveredApp { name, target } => {
-            match launch_discovered_app(&name, &target) {
-                Ok(()) => {
-                    context.remember_application(name.clone());
-                    println!("Launched {name}.");
-                }
-                Err(error) => println!("{error}"),
+            Err(error) => println!("{error}"),
+        },
+
+        Intent::LaunchDiscoveredApp { app } => match launch_discovered_app(&app) {
+            Ok(()) => {
+                context.remember_application(app.name.clone());
+                println!("Launched {}.", app.name);
             }
-        }
+            Err(error) => println!("{error}"),
+        },
 
         Intent::SearchFiles { query } => {
             println!("Searching for: {query}");
@@ -123,18 +117,14 @@ pub fn execute_intent(
             }
         }
 
-        Intent::ReopenLastPath => {
-            match &context.last_folder {
-                Some(path) => {
-                    match Command::new("explorer.exe").arg(path).spawn() {
-                        Ok(_) => println!("Reopened: {path}"),
-                        Err(e) => println!("Failed to open folder: {e}"),
-                    }
-                }
+        Intent::ReopenLastPath => match &context.last_folder {
+            Some(path) => match Command::new("explorer.exe").arg(path).spawn() {
+                Ok(_) => println!("Reopened: {path}"),
+                Err(e) => println!("Failed to open folder: {e}"),
+            },
 
-                None => println!("No previous folder is stored in this session."),
-            }
-        }
+            None => println!("No previous folder is stored in this session."),
+        },
 
         Intent::ShowHelp => {
             print_help();

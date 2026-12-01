@@ -1,5 +1,5 @@
-﻿use crate::commands::{Application, Intent};
-use crate::discovery::AppCatalog;
+use crate::commands::{Application, Intent};
+use crate::discovery::{AppCatalog, Resolution};
 use crate::registry::find_action;
 
 pub fn parse_command(input: &str, catalog: &AppCatalog) -> Option<Intent> {
@@ -68,49 +68,23 @@ pub fn parse_command(input: &str, catalog: &AppCatalog) -> Option<Intent> {
                         format!("*{query}*")
                     };
 
-                    return Some(Intent::SearchFiles {
-                        query: pattern,
-                    });
+                    return Some(Intent::SearchFiles { query: pattern });
                 }
             }
         }
     }
 
-    // Try resolving a discovered application name.
+    // All command pathways use the catalog resolver.
     if normalized.starts_with("open ")
         || normalized.starts_with("launch ")
         || normalized.starts_with("start ")
     {
         let query = trimmed
             .split_once(' ')
-            .map(|(_, remainder)| remainder.trim())
+            .map(|(_, rest)| rest.trim())
             .unwrap_or("");
-
-        if !query.is_empty() {
-            let exact_matches = catalog.exact_match(query);
-
-            if exact_matches.len() == 1 {
-                let app = exact_matches[0];
-
-                return Some(Intent::LaunchDiscoveredApp {
-                    name: app.name.clone(),
-                    target: app.target.clone(),
-                });
-            }
-
-            // Only accept a partial match when it is unambiguous.
-            if exact_matches.is_empty() {
-                let matches = catalog.search(query);
-
-                if matches.len() == 1 {
-                    let app = matches[0];
-
-                    return Some(Intent::LaunchDiscoveredApp {
-                        name: app.name.clone(),
-                        target: app.target.clone(),
-                    });
-                }
-            }
+        if let Resolution::Resolved(app) = catalog.resolve(query) {
+            return Some(Intent::LaunchDiscoveredApp { app });
         }
     }
 
@@ -141,14 +115,32 @@ mod tests {
     fn test_catalog() -> AppCatalog {
         AppCatalog::from_apps(vec![
             DiscoveredApp {
+                id: String::new(),
+                canonical_name: String::new(),
+                aliases: Vec::new(),
+                launch_type: crate::discovery::LaunchType::Executable,
+                app_id: None,
+                sources: Vec::new(),
                 name: "Notepad".into(),
                 target: "notepad.exe".into(),
             },
             DiscoveredApp {
+                id: String::new(),
+                canonical_name: String::new(),
+                aliases: Vec::new(),
+                launch_type: crate::discovery::LaunchType::Executable,
+                app_id: None,
+                sources: Vec::new(),
                 name: "Visual Studio Code".into(),
                 target: "code.exe".into(),
             },
             DiscoveredApp {
+                id: String::new(),
+                canonical_name: String::new(),
+                aliases: Vec::new(),
+                launch_type: crate::discovery::LaunchType::Executable,
+                app_id: None,
+                sources: Vec::new(),
                 name: "Google Chrome".into(),
                 target: "chrome.exe".into(),
             },
@@ -270,9 +262,9 @@ mod tests {
         let catalog = test_catalog();
 
         match parse_command("open Visual Studio Code", &catalog) {
-            Some(Intent::LaunchDiscoveredApp { name, target }) => {
-                assert_eq!(name, "Visual Studio Code");
-                assert_eq!(target, "code.exe");
+            Some(Intent::LaunchDiscoveredApp { app }) => {
+                assert_eq!(app.name, "Visual Studio Code");
+                assert_eq!(app.target, "code.exe");
             }
             _ => panic!("Discovered application was not resolved"),
         }
@@ -283,8 +275,8 @@ mod tests {
         let catalog = test_catalog();
 
         match parse_command("launch Visual Studio", &catalog) {
-            Some(Intent::LaunchDiscoveredApp { name, .. }) => {
-                assert_eq!(name, "Visual Studio Code");
+            Some(Intent::LaunchDiscoveredApp { app }) => {
+                assert_eq!(app.name, "Visual Studio Code");
             }
             _ => panic!("Unique partial match was not resolved"),
         }

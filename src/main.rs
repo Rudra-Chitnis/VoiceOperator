@@ -1,13 +1,13 @@
-﻿mod commands;
+mod audio;
+mod commands;
 mod context;
+mod discovery;
 mod executor;
+mod file_search;
+mod intent_bridge;
 mod parser;
 mod registry;
-mod audio;
 mod speech;
-mod intent_bridge;
-mod discovery;
-mod file_search;
 use context::SessionContext;
 use intent_bridge::IntentBridge;
 use std::io::{self, Write};
@@ -19,19 +19,9 @@ fn main() {
 
     let mut context = SessionContext::default();
 
-    // Discover applications.
-    let app_catalog = match discovery::AppCatalog::discover() {
-        Ok(catalog) => catalog,
-        Err(error) => {
-            println!("Application discovery failed: {error}");
-            discovery::AppCatalog::from_apps(Vec::new())
-        }
-    };
-
-    println!(
-        "Application discovery complete: {} entries loaded.",
-        app_catalog.apps.len()
-    );
+    // Application discovery runs while the intent bridge and audio devices start.
+    let app_catalog = discovery::AppCatalogLoader::start();
+    println!("Application discovery started in the background.");
 
     executor::print_help();
 
@@ -68,22 +58,18 @@ fn main() {
                         println!("\nRecognized speech: {transcript}");
 
                         if let Some(bridge) = bridge.as_mut() {
-                            match bridge.classify(&transcript, &app_catalog) {
+                            let catalog = app_catalog.wait();
+                            match bridge.classify(&transcript, &catalog) {
                                 Ok(Some(intent)) => {
                                     println!("Executing approved intent...");
 
-                                    if !executor::execute_intent(
-                                        intent,
-                                        &mut context,
-                                    ) {
+                                    if !executor::execute_intent(intent, &mut context) {
                                         return;
                                     }
                                 }
 
                                 Ok(None) => {
-                                    println!(
-                                        "Command rejected, unresolved, or ambiguous."
-                                    );
+                                    println!("Command rejected, unresolved, or ambiguous.");
                                 }
 
                                 Err(error) => {
@@ -127,7 +113,16 @@ fn main() {
         }
 
         // Otherwise, treat the input as a typed command.
-        match parser::parse_command(&input, &app_catalog) {
+        let input_lower = input.trim().to_lowercase();
+        let catalog = if input_lower.starts_with("open ")
+            || input_lower.starts_with("launch ")
+            || input_lower.starts_with("start ")
+        {
+            app_catalog.wait()
+        } else {
+            app_catalog.try_snapshot().unwrap_or_default()
+        };
+        match parser::parse_command(&input, &catalog) {
             Some(intent) => {
                 if !executor::execute_intent(intent, &mut context) {
                     break;

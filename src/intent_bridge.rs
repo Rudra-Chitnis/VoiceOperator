@@ -1,17 +1,14 @@
-﻿use crate::commands::{Application, Intent};
-use crate::discovery::AppCatalog;
+use crate::commands::{Application, Intent};
+use crate::discovery::{AppCatalog, Resolution};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const PYTHON_PATH: &str =
-    r"D:\VoiceOperator\laya_test\.venv\Scripts\python.exe";
+const PYTHON_PATH: &str = r"D:\VoiceOperator\laya_test\.venv\Scripts\python.exe";
 
-const BRIDGE_PATH: &str =
-    r"D:\VoiceOperator\laya_test\laya-intent-router\bridge.py";
+const BRIDGE_PATH: &str = r"D:\VoiceOperator\laya_test\laya-intent-router\bridge.py";
 
-const BRIDGE_DIRECTORY: &str =
-    r"D:\VoiceOperator\laya_test\laya-intent-router";
+const BRIDGE_DIRECTORY: &str = r"D:\VoiceOperator\laya_test\laya-intent-router";
 
 #[derive(Serialize)]
 struct BridgeRequest {
@@ -60,11 +57,7 @@ impl IntentBridge {
         })
     }
 
-    pub fn classify(
-        &mut self,
-        text: &str,
-        catalog: &AppCatalog,
-    ) -> Result<Option<Intent>, String> {
+    pub fn classify(&mut self, text: &str, catalog: &AppCatalog) -> Result<Option<Intent>, String> {
         let request = BridgeRequest {
             text: text.to_string(),
         };
@@ -94,16 +87,15 @@ impl IntentBridge {
 
         println!(
             "Router status: {} | reason: {} | score: {:.3}",
-            response.status,
-            response.reason,
-            response.score
+            response.status, response.reason, response.score
         );
 
         if response.status != "approved" {
             return Ok(None);
         }
 
-        let intent_id = response.intent
+        let intent_id = response
+            .intent
             .ok_or("Bridge approved a command without an intent")?;
 
         match intent_id.as_str() {
@@ -125,9 +117,7 @@ impl IntentBridge {
 
             "exit" => Ok(Some(Intent::Shutdown)),
 
-            "launch_application" => {
-                resolve_application(text, catalog)
-            }
+            "launch_application" => resolve_application(text, catalog),
 
             "search_files" => {
                 let query = extract_file_search_query(text);
@@ -140,13 +130,10 @@ impl IntentBridge {
                 Ok(Some(Intent::SearchFiles { query }))
             }
 
-            _ => Err(format!(
-                "Unknown intent received from bridge: {intent_id}"
-            )),
+            _ => Err(format!("Unknown intent received from bridge: {intent_id}")),
         }
     }
 }
-
 
 // --------------------------------------------------
 // File search query extraction
@@ -302,66 +289,29 @@ fn extract_application_query(text: &str) -> String {
     query
 }
 
-fn resolve_application(
-    text: &str,
-    catalog: &AppCatalog,
-) -> Result<Option<Intent>, String> {
+fn resolve_application(text: &str, catalog: &AppCatalog) -> Result<Option<Intent>, String> {
     let query = extract_application_query(text);
-
     if query.is_empty() {
-        println!("No application name was provided.");
         return Ok(None);
     }
-
-    // Prefer exact matches.
-    let exact_matches = catalog.exact_match(&query);
-
-    if exact_matches.len() == 1 {
-        let app = exact_matches[0];
-
-        println!("Resolved application: {}", app.name);
-
-        return Ok(Some(Intent::LaunchDiscoveredApp {
-            name: app.name.clone(),
-            target: app.target.clone(),
-        }));
+    match catalog.resolve(&query) {
+        Resolution::Resolved(app) => {
+            println!("Resolved application: {}", app.name);
+            Ok(Some(Intent::LaunchDiscoveredApp { app }))
+        }
+        Resolution::Ambiguous(apps) => {
+            println!("Application match is ambiguous for '{query}':");
+            for app in apps {
+                println!("  - {}", app.name);
+            }
+            Ok(None)
+        }
+        Resolution::NotFound => {
+            println!("No installed application matched: {query}");
+            Ok(None)
+        }
     }
-
-    if exact_matches.len() > 1 {
-        println!("Application match is ambiguous: {query}");
-        return Ok(None);
-    }
-
-    // If there is no exact match, try a unique partial match.
-    let partial_matches = catalog.search(&query);
-
-    if partial_matches.len() == 1 {
-        let app = partial_matches[0];
-
-        println!("Resolved application: {}", app.name);
-
-        return Ok(Some(Intent::LaunchDiscoveredApp {
-            name: app.name.clone(),
-            target: app.target.clone(),
-        }));
-    }
-
-    if partial_matches.is_empty() {
-        println!("No installed application matched: {query}");
-        return Ok(None);
-    }
-
-    println!(
-        "Application match is ambiguous for '{query}':"
-    );
-
-    for app in partial_matches {
-        println!("  - {}", app.name);
-    }
-
-    Ok(None)
 }
-
 
 impl Drop for IntentBridge {
     fn drop(&mut self) {
@@ -369,7 +319,6 @@ impl Drop for IntentBridge {
         let _ = self._child.wait();
     }
 }
-
 
 // --------------------------------------------------
 // Tests
@@ -383,22 +332,52 @@ mod tests {
     fn sample_catalog() -> AppCatalog {
         AppCatalog::from_apps(vec![
             DiscoveredApp {
+                id: String::new(),
+                canonical_name: String::new(),
+                aliases: Vec::new(),
+                launch_type: crate::discovery::LaunchType::Executable,
+                app_id: None,
+                sources: Vec::new(),
                 name: "Notepad".into(),
                 target: "notepad.exe".into(),
             },
             DiscoveredApp {
+                id: String::new(),
+                canonical_name: String::new(),
+                aliases: Vec::new(),
+                launch_type: crate::discovery::LaunchType::Executable,
+                app_id: None,
+                sources: Vec::new(),
                 name: "Visual Studio Code".into(),
                 target: "code.exe".into(),
             },
             DiscoveredApp {
+                id: String::new(),
+                canonical_name: String::new(),
+                aliases: Vec::new(),
+                launch_type: crate::discovery::LaunchType::Executable,
+                app_id: None,
+                sources: Vec::new(),
                 name: "Google Chrome".into(),
                 target: "chrome.exe".into(),
             },
             DiscoveredApp {
+                id: String::new(),
+                canonical_name: String::new(),
+                aliases: Vec::new(),
+                launch_type: crate::discovery::LaunchType::Executable,
+                app_id: None,
+                sources: Vec::new(),
                 name: "Google Chrome Beta".into(),
                 target: "chrome-beta.exe".into(),
             },
             DiscoveredApp {
+                id: String::new(),
+                canonical_name: String::new(),
+                aliases: Vec::new(),
+                launch_type: crate::discovery::LaunchType::Executable,
+                app_id: None,
+                sources: Vec::new(),
                 name: "Steam".into(),
                 target: "steam.exe".into(),
             },
@@ -412,10 +391,7 @@ mod tests {
             "Google Chrome"
         );
 
-        assert_eq!(
-            extract_application_query("Please open Steam"),
-            "Steam"
-        );
+        assert_eq!(extract_application_query("Please open Steam"), "Steam");
 
         assert_eq!(
             extract_application_query("Can you launch Notepad"),
@@ -427,12 +403,10 @@ mod tests {
     fn resolves_exact_application_match() {
         let catalog = sample_catalog();
 
-        match resolve_application("Open Google Chrome", &catalog)
-            .unwrap()
-        {
-            Some(Intent::LaunchDiscoveredApp { name, target }) => {
-                assert_eq!(name, "Google Chrome");
-                assert_eq!(target, "chrome.exe");
+        match resolve_application("Open Google Chrome", &catalog).unwrap() {
+            Some(Intent::LaunchDiscoveredApp { app }) => {
+                assert_eq!(app.name, "Google Chrome");
+                assert_eq!(app.target, "chrome.exe");
             }
             _ => panic!("Expected Google Chrome to resolve"),
         }
@@ -442,12 +416,10 @@ mod tests {
     fn resolves_unique_partial_match() {
         let catalog = sample_catalog();
 
-        match resolve_application("Launch Steam", &catalog)
-            .unwrap()
-        {
-            Some(Intent::LaunchDiscoveredApp { name, target }) => {
-                assert_eq!(name, "Steam");
-                assert_eq!(target, "steam.exe");
+        match resolve_application("Launch Steam", &catalog).unwrap() {
+            Some(Intent::LaunchDiscoveredApp { app }) => {
+                assert_eq!(app.name, "Steam");
+                assert_eq!(app.target, "steam.exe");
             }
             _ => panic!("Expected Steam to resolve"),
         }
@@ -457,15 +429,13 @@ mod tests {
     fn rejects_ambiguous_partial_match() {
         let catalog = sample_catalog();
 
-        let result = resolve_application("Open Google Chrome", &catalog)
-            .unwrap();
+        let result = resolve_application("Open Google Chrome", &catalog).unwrap();
 
         // Google Chrome is an exact match, so it should resolve
         // rather than being considered ambiguous.
         assert!(result.is_some());
 
-        let result = resolve_application("Open Google", &catalog)
-            .unwrap();
+        let result = resolve_application("Open Google", &catalog).unwrap();
 
         assert!(result.is_none());
     }
@@ -474,11 +444,8 @@ mod tests {
     fn rejects_unknown_application() {
         let catalog = sample_catalog();
 
-        let result = resolve_application(
-            "Open an application that does not exist",
-            &catalog,
-        )
-        .unwrap();
+        let result =
+            resolve_application("Open an application that does not exist", &catalog).unwrap();
 
         assert!(result.is_none());
     }
@@ -487,8 +454,7 @@ mod tests {
     fn rejects_empty_application_query() {
         let catalog = sample_catalog();
 
-        let result = resolve_application("Open", &catalog)
-            .unwrap();
+        let result = resolve_application("Open", &catalog).unwrap();
 
         assert!(result.is_none());
     }
@@ -510,10 +476,7 @@ mod tests {
             "*roadmap*"
         );
 
-        assert_eq!(
-            extract_file_search_query("Find PDF files"),
-            "*.pdf"
-        );
+        assert_eq!(extract_file_search_query("Find PDF files"), "*.pdf");
 
         assert_eq!(
             extract_file_search_query("Search my files for *.pdf"),
@@ -541,9 +504,3 @@ mod tests {
         );
     }
 }
-
-
-
-
-
-
