@@ -28,6 +28,7 @@ Goal achieved with a unified Rust catalog and shared typed/semantic resolver.
 - Research: Funke MIT (Get-StartApps+AUMID, PATH, background indexing): https://github.com/klappstuhlpy/funke. Flow Launcher MIT (separate Win32/UWP providers, search cache, configurable source controls, bounded shell-link resolution): https://github.com/Flow-Launcher/Flow.Launcher. Both influenced architecture only; neither is a dependency and no implementation was copied.
 - Verification: `cargo test` — 29 passed; `cargo check` passed; live PowerShell script returned 712 records from all four sources with no source errors. No Store/Settings manual launch run.
 - Limits: no persistent cache, periodic refresh, uninstall-registration or install-folder scan; PATH denylist can include developer tools; Start Menu arguments ignored; duplicate names across distinct identities stay ambiguous; real launch success was not manually tested.
+- Commit: `d2e95c6` (`Add unified Windows application catalog`).
 - Files: `src/discovery.rs`, `src/commands.rs`, `src/parser.rs`, `src/intent_bridge.rs`, `src/executor.rs`, `src/main.rs`, `AI_CONTEXT.md`, `ROADMAP.md`. No dependencies added.
 
 ## M6 — Normalization/resolution

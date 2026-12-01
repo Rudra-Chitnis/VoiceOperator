@@ -31,7 +31,7 @@ Bridge: `D:\VoiceOperator\laya_test\laya-intent-router\bridge.py`
 API: `from laya_intent_router import LayaIntentRouter`; `router = LayaIntentRouter.from_pretrained()`; `router.route(text, INTENTS)`. JSON-lines, safety filters, threshold ~0.80.
 
 ## State (2026-12-01)
-Baseline: `026735e — Integrate local file search with UFFS`; implementation branch: `feature/unified-app-catalog`.
+Baseline: `026735e — Integrate local file search with UFFS`; implementation branch: `feature/unified-app-catalog`; M5 code commit: `d2e95c6`.
 Local user artifacts preserved: `data/test_recording.wav` (modified), `data/transcription.txt`, and this context/roadmap were pre-existing untracked/modified at task start.
 
 M5 unified application discovery is implemented in `src/discovery.rs` and integrated with typed parsing, semantic routing, and launch dispatch. Sources: user/all-users Start Menu `.lnk` targets, Windows `Get-StartApps` names/AUMIDs, HKCU/HKLM Registry App Paths, and filtered one-directory PATH executables. One PowerShell collection process runs asynchronously during bridge/audio initialization; a native PATH scan remains available if PowerShell output is unavailable or malformed. Measured in this environment: 712 raw entries; discovery script 9.56 s on a cold PowerShell run and 6.8 s on a warm repeat. Section timings on a warm pass: Start Menu 493 ms, Get-StartApps 2,543 ms, App Paths 80 ms, PATH 252 ms. There is no persisted cache yet.
