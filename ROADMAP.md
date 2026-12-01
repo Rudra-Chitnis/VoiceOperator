@@ -38,7 +38,7 @@ Goal achieved with a unified Rust catalog and shared typed/semantic resolver.
 - Typed and semantic routes load the catalog only for dynamic app resolution.
 - Registered IDs accept the observed Get-StartApps formats under bounded validation; packaged executable and AUMID records merge only on matching package family and canonical display name. Explorer dispatch reports a request sent rather than claiming confirmed app startup.
 - Tests: 40 passed; cargo check passed. M6 was not started.
-- Hardening commit and push status: recorded after Git operations.
+- Commit: `9eefada81a628ffb3f9da78e6d4b16b452a7a664` (`Harden M5 application discovery and resolution`). Push status: pending.
 
 ## M6 — Normalization/resolution
 Retain existing router; normalize extensions and spoken variants (DOCX/PDF/XLSX/PPTX/TXT/CSV etc.), spoken letters, punctuation, aliases, fuzzy matches; separate entities; rank/explain confidence and clarify ambiguity. Regression corpus. Exit: consistent common variants and safe ambiguity handling.

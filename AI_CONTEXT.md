@@ -31,7 +31,7 @@ Bridge: `D:\VoiceOperator\laya_test\laya-intent-router\bridge.py`
 API: `from laya_intent_router import LayaIntentRouter`; `router = LayaIntentRouter.from_pretrained()`; `router.route(text, INTENTS)`. JSON-lines, safety filters, threshold ~0.80.
 
 ## State (2026-12-01)
-Baseline before M5 hardening: `feature/unified-app-catalog` at `4a631276475db63a04c01fab7a8d9135b682a013`; hardening branch: `feature/m5-hardening`.
+Baseline before M5 hardening: `feature/unified-app-catalog` at `4a631276475db63a04c01fab7a8d9135b682a013`; hardening branch: `feature/m5-hardening`; commit: `9eefada81a628ffb3f9da78e6d4b16b452a7a664` (`Harden M5 application discovery and resolution`).
 Local user artifacts preserved: `data/test_recording.wav` (modified), `data/transcription.txt`, and this context/roadmap were pre-existing untracked/modified at task start.
 
 M5 unified application discovery is implemented in `src/discovery.rs` and integrated with typed parsing, semantic routing, and launch dispatch. Sources: user/all-users Start Menu `.lnk` targets, Windows `Get-StartApps` names/AUMIDs, HKCU/HKLM Registry App Paths, and filtered one-directory PATH executables. One PowerShell collection process runs asynchronously during bridge/audio initialization; a native PATH scan remains available if PowerShell output is unavailable or malformed. Baseline measurements: 712 raw entries; discovery script 9.56 s on a cold PowerShell run and 6.8 s warm. During hardening, the revised script returned 682 entries, zero source errors, in 3.699 s when invoked in an already-running PowerShell session (not directly comparable to process-cold startup). There is no persisted cache yet.
