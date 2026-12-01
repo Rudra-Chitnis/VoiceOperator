@@ -58,8 +58,7 @@ fn main() {
                         println!("\nRecognized speech: {transcript}");
 
                         if let Some(bridge) = bridge.as_mut() {
-                            let catalog = app_catalog.wait();
-                            match bridge.classify(&transcript, &catalog) {
+                            match bridge.classify(&transcript, || app_catalog.wait()) {
                                 Ok(Some(intent)) => {
                                     println!("Executing approved intent...");
 
@@ -113,16 +112,7 @@ fn main() {
         }
 
         // Otherwise, treat the input as a typed command.
-        let input_lower = input.trim().to_lowercase();
-        let catalog = if input_lower.starts_with("open ")
-            || input_lower.starts_with("launch ")
-            || input_lower.starts_with("start ")
-        {
-            app_catalog.wait()
-        } else {
-            app_catalog.try_snapshot().unwrap_or_default()
-        };
-        match parser::parse_command(&input, &catalog) {
+        match parser::parse_command_with_catalog(&input, || app_catalog.wait()) {
             Some(intent) => {
                 if !executor::execute_intent(intent, &mut context) {
                     break;

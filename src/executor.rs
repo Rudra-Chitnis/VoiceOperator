@@ -38,12 +38,18 @@ fn launch_application(application: Application) -> Result<(), String> {
         .map_err(|e| format!("Failed to launch {executable}: {e}"))
 }
 
-fn launch_discovered_app(app: &DiscoveredApp) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchStatus {
+    ExecutableStarted,
+    AppsFolderRequestSent,
+}
+
+fn launch_discovered_app(app: &DiscoveredApp) -> Result<LaunchStatus, String> {
     crate::discovery::validate_launch_target(app)?;
     match app.launch_type {
         LaunchType::Executable => Command::new(Path::new(&app.target))
             .spawn()
-            .map(|_| ())
+            .map(|_| LaunchStatus::ExecutableStarted)
             .map_err(|e| format!("Failed to launch {}: {e}", app.name)),
         LaunchType::Aumid => {
             let id = app.app_id.as_deref().unwrap_or(&app.target);
@@ -57,7 +63,7 @@ fn launch_discovered_app(app: &DiscoveredApp) -> Result<(), String> {
             Command::new(explorer)
                 .arg(format!("shell:AppsFolder\\{id}"))
                 .spawn()
-                .map(|_| ())
+                .map(|_| LaunchStatus::AppsFolderRequestSent)
                 .map_err(|e| format!("Failed to launch registered application {}: {e}", app.name))
         }
     }
@@ -80,9 +86,13 @@ pub fn execute_intent(intent: Intent, context: &mut SessionContext) -> bool {
         },
 
         Intent::LaunchDiscoveredApp { app } => match launch_discovered_app(&app) {
-            Ok(()) => {
+            Ok(LaunchStatus::ExecutableStarted) => {
                 context.remember_application(app.name.clone());
-                println!("Launched {}.", app.name);
+                println!("Started {}.", app.name);
+            }
+            Ok(LaunchStatus::AppsFolderRequestSent) => {
+                context.remember_application(app.name.clone());
+                println!("Sent a Windows app launch request for {}.", app.name);
             }
             Err(error) => println!("{error}"),
         },

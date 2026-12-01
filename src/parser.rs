@@ -1,8 +1,17 @@
 use crate::commands::{Application, Intent};
 use crate::discovery::{AppCatalog, Resolution};
 use crate::registry::find_action;
+use std::path::Path;
 
+#[cfg(test)]
 pub fn parse_command(input: &str, catalog: &AppCatalog) -> Option<Intent> {
+    parse_command_with_catalog(input, || catalog.clone())
+}
+
+pub fn parse_command_with_catalog(
+    input: &str,
+    load_catalog: impl FnOnce() -> AppCatalog,
+) -> Option<Intent> {
     let trimmed = input.trim();
     let normalized = trimmed.to_lowercase();
 
@@ -74,36 +83,66 @@ pub fn parse_command(input: &str, catalog: &AppCatalog) -> Option<Intent> {
         }
     }
 
-    // All command pathways use the catalog resolver.
-    if normalized.starts_with("open ")
-        || normalized.starts_with("launch ")
-        || normalized.starts_with("start ")
-    {
-        let query = trimmed
-            .split_once(' ')
-            .map(|(_, rest)| rest.trim())
-            .unwrap_or("");
-        if let Resolution::Resolved(app) = catalog.resolve(query) {
-            return Some(Intent::LaunchDiscoveredApp { app });
+    // Explicit navigation prefixes always retain path semantics.
+    for prefix in ["open folder ", "go to "] {
+        if normalized.starts_with(prefix) {
+            let path = trimmed[prefix.len()..].trim();
+            return (!path.is_empty()).then(|| Intent::OpenPath {
+                path: path.to_string(),
+            });
         }
     }
 
-    // Check folder/path commands.
-    let prefixes = ["open folder ", "go to ", "open "];
-
-    for prefix in prefixes {
+    // Dynamic application commands are terminal when unresolved: they must not
+    // be reinterpreted as paths. `open <path>` remains supported for explicit
+    // path syntax and existing relative paths.
+    for prefix in ["open ", "launch ", "start "] {
         if normalized.starts_with(prefix) {
-            let path = trimmed[prefix.len()..].trim();
+            let query = trimmed
+                .split_once(' ')
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
+            if query.is_empty() {
+                return None;
+            }
 
-            if !path.is_empty() {
+            if prefix == "open " && (is_explicit_path(query) || Path::new(unquote(query)).exists())
+            {
                 return Some(Intent::OpenPath {
-                    path: path.to_string(),
+                    path: unquote(query).to_string(),
                 });
             }
+
+            return match load_catalog().resolve(query) {
+                Resolution::Resolved(app) => Some(Intent::LaunchDiscoveredApp { app }),
+                Resolution::Ambiguous(_) => None,
+                Resolution::NotFound => None,
+            };
         }
     }
 
     None
+}
+
+fn unquote(value: &str) -> &str {
+    value.trim().trim_matches(['"', '\'', '`']).trim()
+}
+
+fn is_explicit_path(value: &str) -> bool {
+    let value = unquote(value);
+    let bytes = value.as_bytes();
+    value.starts_with('\\')
+        || value.starts_with('/')
+        || value.starts_with("./")
+        || value.starts_with(".\\")
+        || value.starts_with("../")
+        || value.starts_with("..\\")
+        || value.contains('/')
+        || value.contains('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
 }
 
 #[cfg(test)]
@@ -143,6 +182,16 @@ mod tests {
                 sources: Vec::new(),
                 name: "Google Chrome".into(),
                 target: "chrome.exe".into(),
+            },
+            DiscoveredApp {
+                id: String::new(),
+                canonical_name: String::new(),
+                aliases: Vec::new(),
+                launch_type: crate::discovery::LaunchType::Executable,
+                app_id: None,
+                sources: Vec::new(),
+                name: "Google Chrome Beta".into(),
+                target: "chrome-beta.exe".into(),
             },
         ])
     }
@@ -280,6 +329,80 @@ mod tests {
             }
             _ => panic!("Unique partial match was not resolved"),
         }
+    }
+
+    #[test]
+    fn application_requests_do_not_fall_through_to_path_opening() {
+        let catalog = test_catalog();
+        for command in [
+            "open an unknown application",
+            "launch something that doesn't exist",
+            "open Google",
+            "open Chrome Betamax",
+        ] {
+            assert!(parse_command(command, &catalog).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn explicit_open_path_and_folder_aliases_keep_path_semantics() {
+        let catalog = test_catalog();
+        for command in [
+            "open D:\\VoiceOperator\\missing-folder",
+            "open folder D:\\VoiceOperator\\missing-folder",
+            "go to D:\\VoiceOperator\\missing-folder",
+        ] {
+            assert!(
+                matches!(
+                    parse_command(command, &catalog),
+                    Some(Intent::OpenPath { .. })
+                ),
+                "{command}"
+            );
+        }
+        let current = std::env::current_dir().unwrap();
+        let command = format!("open \"{}\"", current.display());
+        assert!(matches!(
+            parse_command(&command, &catalog),
+            Some(Intent::OpenPath { .. })
+        ));
+    }
+
+    #[test]
+    fn catalog_loading_is_lazy_for_non_application_commands() {
+        assert!(matches!(
+            parse_command_with_catalog("help", || panic!("help must not wait for discovery")),
+            Some(Intent::ShowHelp)
+        ));
+        assert!(matches!(
+            parse_command_with_catalog("search for roadmap", || panic!(
+                "file search must not wait"
+            )),
+            Some(Intent::SearchFiles { .. })
+        ));
+        assert!(matches!(
+            parse_command_with_catalog("open notepad", || panic!("fixed command must not wait")),
+            Some(Intent::LaunchApplication {
+                application: Application::Notepad
+            })
+        ));
+        assert!(matches!(
+            parse_command_with_catalog("open D:\\VoiceOperator", || panic!(
+                "path command must not wait"
+            )),
+            Some(Intent::OpenPath { .. })
+        ));
+    }
+
+    #[test]
+    fn dynamic_application_command_loads_catalog_when_needed() {
+        let mut loaded = false;
+        let intent = parse_command_with_catalog("open Chrome", || {
+            loaded = true;
+            test_catalog()
+        });
+        assert!(loaded);
+        assert!(matches!(intent, Some(Intent::LaunchDiscoveredApp { .. })));
     }
 
     #[test]

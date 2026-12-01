@@ -57,7 +57,11 @@ impl IntentBridge {
         })
     }
 
-    pub fn classify(&mut self, text: &str, catalog: &AppCatalog) -> Result<Option<Intent>, String> {
+    pub fn classify(
+        &mut self,
+        text: &str,
+        load_catalog: impl FnOnce() -> AppCatalog,
+    ) -> Result<Option<Intent>, String> {
         let request = BridgeRequest {
             text: text.to_string(),
         };
@@ -90,48 +94,56 @@ impl IntentBridge {
             response.status, response.reason, response.score
         );
 
-        if response.status != "approved" {
-            return Ok(None);
-        }
+        response_to_intent(text, response, load_catalog)
+    }
+}
 
-        let intent_id = response
-            .intent
-            .ok_or("Bridge approved a command without an intent")?;
+fn response_to_intent(
+    text: &str,
+    response: BridgeResponse,
+    load_catalog: impl FnOnce() -> AppCatalog,
+) -> Result<Option<Intent>, String> {
+    if response.status != "approved" {
+        return Ok(None);
+    }
 
-        match intent_id.as_str() {
-            "open_notepad" => Ok(Some(Intent::LaunchApplication {
-                application: Application::Notepad,
-            })),
+    let intent_id = response
+        .intent
+        .ok_or("Bridge approved a command without an intent")?;
 
-            "open_explorer" => Ok(Some(Intent::LaunchApplication {
-                application: Application::Explorer,
-            })),
+    match intent_id.as_str() {
+        "open_notepad" => Ok(Some(Intent::LaunchApplication {
+            application: Application::Notepad,
+        })),
 
-            "open_calculator" => Ok(Some(Intent::LaunchApplication {
-                application: Application::Calculator,
-            })),
+        "open_explorer" => Ok(Some(Intent::LaunchApplication {
+            application: Application::Explorer,
+        })),
 
-            "open_last_folder" => Ok(Some(Intent::ReopenLastPath)),
+        "open_calculator" => Ok(Some(Intent::LaunchApplication {
+            application: Application::Calculator,
+        })),
 
-            "help" => Ok(Some(Intent::ShowHelp)),
+        "open_last_folder" => Ok(Some(Intent::ReopenLastPath)),
 
-            "exit" => Ok(Some(Intent::Shutdown)),
+        "help" => Ok(Some(Intent::ShowHelp)),
 
-            "launch_application" => resolve_application(text, catalog),
+        "exit" => Ok(Some(Intent::Shutdown)),
 
-            "search_files" => {
-                let query = extract_file_search_query(text);
+        "launch_application" => resolve_application(text, &load_catalog()),
 
-                if query.is_empty() {
-                    println!("No file search query was provided.");
-                    return Ok(None);
-                }
+        "search_files" => {
+            let query = extract_file_search_query(text);
 
-                Ok(Some(Intent::SearchFiles { query }))
+            if query.is_empty() {
+                println!("No file search query was provided.");
+                return Ok(None);
             }
 
-            _ => Err(format!("Unknown intent received from bridge: {intent_id}")),
+            Ok(Some(Intent::SearchFiles { query }))
         }
+
+        _ => Err(format!("Unknown intent received from bridge: {intent_id}")),
     }
 }
 
@@ -382,6 +394,57 @@ mod tests {
                 target: "steam.exe".into(),
             },
         ])
+    }
+
+    fn approved_response(intent: &str) -> BridgeResponse {
+        BridgeResponse {
+            status: "approved".into(),
+            reason: "test".into(),
+            intent: Some(intent.into()),
+            score: 1.0,
+        }
+    }
+
+    #[test]
+    fn fixed_and_file_intents_do_not_load_application_catalog() {
+        for intent in [
+            "help",
+            "exit",
+            "open_notepad",
+            "open_explorer",
+            "open_calculator",
+        ] {
+            assert!(
+                response_to_intent("help", approved_response(intent), || {
+                    panic!("{intent} must not wait for app discovery")
+                })
+                .is_ok()
+            );
+        }
+        assert!(matches!(
+            response_to_intent("Find roadmap", approved_response("search_files"), || {
+                panic!("file search must not wait for app discovery")
+            }),
+            Ok(Some(Intent::SearchFiles { .. }))
+        ));
+    }
+
+    #[test]
+    fn semantic_application_intent_loads_catalog_lazily() {
+        let mut loaded = false;
+        let result = response_to_intent(
+            "Open Google Chrome",
+            approved_response("launch_application"),
+            || {
+                loaded = true;
+                sample_catalog()
+            },
+        )
+        .unwrap();
+        assert!(loaded);
+        assert!(
+            matches!(result, Some(Intent::LaunchDiscoveredApp { app }) if app.name == "Google Chrome")
+        );
     }
 
     #[test]

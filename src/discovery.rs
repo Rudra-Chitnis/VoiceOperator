@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -67,19 +67,23 @@ impl AppCatalogLoader {
     pub fn wait(&self) -> AppCatalog {
         let (lock, ready) = &*self.result;
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let was_pending = state.is_none();
+        let waiting_started = Instant::now();
         while state.is_none() {
             state = ready
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+        if was_pending {
+            let waited = waiting_started.elapsed();
+            if waited >= Duration::from_millis(1) {
+                eprintln!(
+                    "Application command waited {:.0} ms for discovery.",
+                    waited.as_secs_f64() * 1000.0
+                );
+            }
+        }
         state.as_ref().expect("catalog set before notify").clone()
-    }
-
-    pub fn try_snapshot(&self) -> Option<AppCatalog> {
-        let (lock, _) = &*self.result;
-        lock.lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
     }
 }
 
@@ -214,6 +218,7 @@ impl AppCatalog {
             }
             add_unique(&mut app.sources, item.source);
         }
+        merge_packaged_executables(&mut by_identity);
         let mut apps: Vec<_> = by_identity.into_values().collect();
         apps.sort_by(|a, b| {
             a.canonical_name
@@ -266,34 +271,55 @@ impl AppCatalog {
     }
 
     pub fn resolve(&self, query: &str) -> Resolution {
-        let query = canonical_name(query);
+        let original_query = query.trim().trim_matches(['"', '\'', '`']);
+        let query = canonical_name(original_query);
         if query.is_empty() {
             return Resolution::NotFound;
         }
+        let query_compact = normalize(&query);
+        let query_length = query_compact.chars().count();
         let mut candidates: Vec<(&DiscoveredApp, u8)> = self
             .apps
             .iter()
             .filter_map(|app| {
-                let names = std::iter::once(app.canonical_name.as_str())
-                    .chain(app.aliases.iter().map(|s| s.as_str()));
-                let rank = names
-                    .map(|name| {
-                        let normalized = canonical_name(name);
-                        if normalized == query {
-                            Some(0)
-                        } else if normalized.replace(' ', "") == query.replace(' ', "") {
-                            Some(1)
-                        } else if normalized.starts_with(&query) || query.starts_with(&normalized) {
-                            Some(2)
-                        } else if token_contains(&normalized, &query) {
-                            Some(3)
-                        } else {
-                            None
-                        }
-                    })
-                    .flatten()
-                    .min();
-                rank.map(|rank| (app, rank))
+                let canonical = canonical_name(&app.name);
+                let mut ranks = vec![
+                    if app.name.eq_ignore_ascii_case(original_query) || canonical == query {
+                        Some(0)
+                    } else {
+                        None
+                    },
+                    if normalize(&canonical) == query_compact {
+                        Some(1)
+                    } else {
+                        None
+                    },
+                ];
+                for alias in &app.aliases {
+                    let alias_canonical = canonical_name(alias);
+                    ranks.push(if alias.eq_ignore_ascii_case(original_query) {
+                        Some(2)
+                    } else {
+                        None
+                    });
+                    ranks.push(if alias_canonical == query {
+                        Some(2)
+                    } else {
+                        None
+                    });
+                    ranks.push(if normalize(&alias_canonical) == query_compact {
+                        Some(3)
+                    } else {
+                        None
+                    });
+                    if query_length >= 3 && alias_canonical.starts_with(&query) {
+                        ranks.push(Some(5));
+                    }
+                }
+                if query_length >= 3 && canonical.starts_with(&query) {
+                    ranks.push(Some(4));
+                }
+                ranks.into_iter().flatten().min().map(|rank| (app, rank))
             })
             .collect();
         if candidates.is_empty() {
@@ -306,10 +332,8 @@ impl AppCatalog {
             .filter(|(_, rank)| *rank == best)
             .map(|(app, _)| app.clone())
             .collect();
-        if winners.len() == 1 && best <= 2 {
+        if winners.len() == 1 && best <= 5 {
             Resolution::Resolved(winners[0].clone())
-        } else if winners.len() == 1 {
-            Resolution::NotFound
         } else {
             Resolution::Ambiguous(winners)
         }
@@ -408,12 +432,79 @@ pub fn canonical_name(value: &str) -> String {
         .join(" ")
 }
 
-fn token_contains(name: &str, query: &str) -> bool {
-    let q: Vec<_> = query.split_whitespace().collect();
-    let n: Vec<_> = name.split_whitespace().collect();
-    !q.is_empty()
-        && q.iter()
-            .all(|part| n.iter().any(|token| token.starts_with(part)))
+fn package_family_from_path(path: &str) -> Option<String> {
+    for component in Path::new(path).components() {
+        let component = component.as_os_str().to_str()?;
+        let fields: Vec<_> = component.split('_').collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let publisher_id = *fields.last()?;
+        if publisher_id.len() != 13 || !publisher_id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        for version_index in 1..fields.len().saturating_sub(3) {
+            let version: Vec<_> = fields[version_index].split('.').collect();
+            let is_version = version.len() == 4
+                && version
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()));
+            let architecture = fields[version_index + 1];
+            if is_version && matches!(architecture, "x86" | "x64" | "arm" | "arm64" | "neutral") {
+                let package_name = fields[..version_index].join("_");
+                return Some(format!("{package_name}_{publisher_id}").to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn merge_packaged_executables(apps: &mut HashMap<String, DiscoveredApp>) {
+    let mut registered_by_identity = HashMap::new();
+    for (key, app) in apps.iter() {
+        if app.launch_type != LaunchType::Aumid {
+            continue;
+        }
+        let Some(app_id) = app.app_id.as_deref() else {
+            continue;
+        };
+        let Some((family, _)) = app_id.split_once('!') else {
+            continue;
+        };
+        registered_by_identity.insert(
+            (family.to_ascii_lowercase(), canonical_name(&app.name)),
+            key.clone(),
+        );
+    }
+
+    let mut merges = Vec::new();
+    for (key, app) in apps.iter() {
+        if app.launch_type != LaunchType::Executable {
+            continue;
+        }
+        let Some(family) = package_family_from_path(&app.target) else {
+            continue;
+        };
+        let identity = (family, canonical_name(&app.name));
+        if let Some(registered_key) = registered_by_identity.get(&identity) {
+            merges.push((key.clone(), registered_key.clone()));
+        }
+    }
+
+    for (executable_key, registered_key) in merges {
+        let Some(executable) = apps.remove(&executable_key) else {
+            continue;
+        };
+        if let Some(registered) = apps.get_mut(&registered_key) {
+            add_unique(&mut registered.aliases, executable.name);
+            for alias in executable.aliases {
+                add_unique(&mut registered.aliases, alias);
+            }
+            for source in executable.sources {
+                add_unique(&mut registered.sources, source);
+            }
+        }
+    }
 }
 
 fn normalize_path(value: &str) -> String {
@@ -444,9 +535,16 @@ pub fn validate_launch_target(app: &DiscoveredApp) -> Result<(), String> {
         LaunchType::Aumid => {
             let id = app.app_id.as_deref().unwrap_or(&app.target);
             if id.is_empty()
-                || !id
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '!'))
+                || id.len() > 128
+                || !id.bytes().all(|c| {
+                    c.is_ascii_graphic()
+                        && !matches!(
+                            c,
+                            b'"' | b'<' | b'>' | b':' | b'/' | b'|' | b'?' | b'*' | b'%' | b'^'
+                        )
+                })
+                || id.starts_with('\\')
+                || id.split('\\').any(|component| component == "..")
             {
                 return Err(format!(
                     "Invalid registered application identifier for {}",
@@ -481,7 +579,19 @@ try {
 # Windows registered Start applications include packaged apps that have no useful .exe shortcut.
 try {
   if (Get-Command Get-StartApps -ErrorAction SilentlyContinue) {
-    Get-StartApps | ForEach-Object { if ($_.AppID) { Add-App $_.Name $_.AppID 'aumid' 'start_apps' $_.AppID } }
+    Get-StartApps | ForEach-Object {
+      if ($_.AppID) {
+        if ($_.AppID -match '^[A-Za-z]:\\.*(?i:\.exe)$' -and (Test-Path -LiteralPath $_.AppID -PathType Leaf)) {
+          Add-App $_.Name $_.AppID 'executable' 'start_apps' $null
+        } elseif ($_.AppID -match '^[A-Za-z][A-Za-z0-9.+-]*://') {
+          # Protocol handlers are not executable apps in this launch dispatcher.
+        } elseif ($_.AppID -match '^[A-Za-z]:\\' -and $_.AppID -notmatch '(?i:\.exe$)') {
+          # Start-menu items for documents/settings are not app launch targets.
+        } else {
+          Add-App $_.Name $_.AppID 'aumid' 'start_apps' $_.AppID
+        }
+      }
+    }
   } else { $errors.Add('Get-StartApps is unavailable') }
 } catch { $errors.Add("Get-StartApps: $($_.Exception.Message)") }
 # App Paths registration provides a strong executable identity and explicit registration.
@@ -574,6 +684,52 @@ mod tests {
             AppCatalog::from_apps(vec![app("Visual Studio Code", r"C:\Apps\code.exe", &[])]);
         assert_eq!(catalog.resolve("studio"), Resolution::NotFound);
     }
+
+    #[test]
+    fn longer_query_never_resolves_to_shorter_application_name() {
+        let catalog = AppCatalog::from_apps(vec![app("Chrome", r"C:\Apps\chrome.exe", &[])]);
+        assert_eq!(catalog.resolve("Chrome Beta"), Resolution::NotFound);
+    }
+
+    #[test]
+    fn ambiguous_prefix_and_similar_names_are_conservative() {
+        let catalog = AppCatalog::from_apps(vec![
+            app("Google Chrome", r"C:\Apps\chrome.exe", &[]),
+            app("Google Chrome Beta", r"C:\Apps\chrome-beta.exe", &[]),
+        ]);
+        assert!(matches!(
+            catalog.resolve("Google"),
+            Resolution::Ambiguous(_)
+        ));
+        assert!(matches!(
+            catalog.resolve("Google Chrome Beta"),
+            Resolution::Resolved(_)
+        ));
+    }
+
+    #[test]
+    fn canonicalization_collisions_remain_ambiguous() {
+        let catalog = AppCatalog::from_apps(vec![
+            app("Alpha-Beta", r"C:\Apps\one.exe", &[]),
+            app("Alpha Beta", r"C:\Apps\two.exe", &[]),
+        ]);
+        assert!(matches!(
+            catalog.resolve("alpha beta"),
+            Resolution::Ambiguous(_)
+        ));
+    }
+
+    #[test]
+    fn canonical_name_match_outranks_another_apps_alias() {
+        let catalog = AppCatalog::from_apps(vec![
+            app("Editor", r"C:\Apps\editor.exe", &[]),
+            app("Code Studio", r"C:\Apps\code.exe", &["Editor"]),
+        ]);
+        match catalog.resolve("Editor") {
+            Resolution::Resolved(app) => assert_eq!(app.name, "Editor"),
+            other => panic!("Expected canonical exact match, got {other:?}"),
+        }
+    }
     #[test]
     fn validates_executable_extension() {
         assert!(is_executable_target("C:\\app.exe"));
@@ -592,8 +748,16 @@ mod tests {
             sources: Vec::new(),
         };
         assert!(validate_launch_target(&app).is_ok());
+        let mut shell_item = app.clone();
+        shell_item.app_id =
+            Some(r"{6D809377-6AF0-444B-8957-A3773F02200E}\WSL\wslsettings\wslsettings.exe".into());
+        assert!(validate_launch_target(&shell_item).is_ok());
         let mut invalid = app;
         invalid.app_id = Some("Example!App & calc".into());
+        assert!(validate_launch_target(&invalid).is_err());
+        invalid.app_id = Some("Example!App with spaces".into());
+        assert!(validate_launch_target(&invalid).is_err());
+        invalid.app_id = Some("Example!App:calc".into());
         assert!(validate_launch_target(&invalid).is_err());
     }
     #[test]
@@ -645,6 +809,46 @@ mod tests {
         assert!(matches!(
             catalog.resolve("Packaged Editor"),
             Resolution::Ambiguous(_)
+        ));
+    }
+
+    #[test]
+    fn merges_packaged_executable_only_with_matching_registered_identity() {
+        let catalog = AppCatalog::from_raw(vec![
+            RawApp {
+                name: "Notepad".into(),
+                target: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+                launch_type: LaunchType::Aumid,
+                source: "start_apps".into(),
+                app_id: Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into()),
+            },
+            RawApp {
+                name: "Notepad".into(),
+                target: r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0.1.0_x64__8wekyb3d8bbwe\Notepad.exe".into(),
+                launch_type: LaunchType::Executable,
+                source: "start_apps".into(),
+                app_id: None,
+            },
+            RawApp {
+                name: "Notepad Beta".into(),
+                target: r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0.1.0_x64__8wekyb3d8bbwe\NotepadBeta.exe".into(),
+                launch_type: LaunchType::Executable,
+                source: "start_apps".into(),
+                app_id: None,
+            },
+        ]);
+
+        assert_eq!(catalog.apps.len(), 2);
+        let notepad = catalog
+            .apps
+            .iter()
+            .find(|app| app.name == "Notepad")
+            .unwrap();
+        assert_eq!(notepad.launch_type, LaunchType::Aumid);
+        assert!(notepad.sources.contains(&"start_apps".to_string()));
+        assert!(matches!(
+            catalog.resolve("Notepad"),
+            Resolution::Resolved(_)
         ));
     }
 }
