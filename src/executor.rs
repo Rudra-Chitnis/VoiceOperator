@@ -68,7 +68,14 @@ fn launch_discovered_app(app: &DiscoveredApp) -> Result<LaunchStatus, String> {
         }
     }
 }
-pub fn execute_intent(intent: Intent, context: &mut SessionContext) -> bool {
+#[derive(Debug)]
+pub enum ExecutionOutcome {
+    Continue,
+    Shutdown,
+    FileSearch(crate::file_search::FileSearchPage),
+}
+
+pub fn execute_intent(intent: Intent, context: &mut SessionContext) -> ExecutionOutcome {
     match intent {
         Intent::LaunchApplication { application } => match launch_application(application) {
             Ok(()) => {
@@ -97,12 +104,16 @@ pub fn execute_intent(intent: Intent, context: &mut SessionContext) -> bool {
             Err(error) => println!("{error}"),
         },
 
-        Intent::SearchFiles { query } => {
+        Intent::SearchFiles { query, extensions } => {
             println!("Searching for: {query}");
 
-            match crate::file_search::search_files(&query, 10) {
-                Ok(results) => {
-                    crate::file_search::print_results(&results);
+            match crate::file_search::search_files(
+                &query,
+                &extensions,
+                crate::file_search::DEFAULT_RESULT_LIMIT,
+            ) {
+                Ok(page) => {
+                    return ExecutionOutcome::FileSearch(page);
                 }
                 Err(error) => {
                     println!("File search failed: {error}");
@@ -111,19 +122,28 @@ pub fn execute_intent(intent: Intent, context: &mut SessionContext) -> bool {
         }
 
         Intent::OpenPath { path } => {
-            if !Path::new(&path).exists() {
-                println!("Path does not exist: {path}");
-                return true;
-            }
-
-            match Command::new("explorer.exe").arg(&path).spawn() {
-                Ok(_) => {
-                    context.remember_folder(path.clone());
+            match open_path_with(Path::new(&path), |existing_path| {
+                Command::new("explorer.exe")
+                    .arg(existing_path)
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|error| format!("Failed to open path: {error}"))
+            }) {
+                Ok(()) => {
+                    let remembered = if Path::new(&path).is_dir() {
+                        path.clone()
+                    } else {
+                        Path::new(&path)
+                            .parent()
+                            .map(|parent| parent.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone())
+                    };
+                    context.remember_folder(remembered);
                     context.remember_application("File Explorer".to_string());
                     println!("Opened: {path}");
                 }
 
-                Err(e) => println!("Failed to open path: {e}"),
+                Err(error) => println!("{error}"),
             }
         }
 
@@ -142,9 +162,48 @@ pub fn execute_intent(intent: Intent, context: &mut SessionContext) -> bool {
 
         Intent::Shutdown => {
             println!("VoiceOperator shutting down.");
-            return false;
+            return ExecutionOutcome::Shutdown;
         }
     }
 
-    true
+    ExecutionOutcome::Continue
+}
+
+/// Shared validation boundary for explicit paths and selected search results.
+/// The injected dispatcher makes this safety check testable without launching
+/// Explorer in unit tests.
+pub fn open_path_with(
+    path: &Path,
+    dispatch: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("Path does not exist: {}", path.display()));
+    }
+    dispatch(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_dispatch_receives_only_the_validated_existing_path() {
+        let path = std::env::temp_dir().join(format!(
+            "voiceoperator-open-test-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"fixture").unwrap();
+        let mut dispatched = false;
+        open_path_with(&path, |received| {
+            dispatched = true;
+            assert_eq!(received, path.as_path());
+            Ok(())
+        })
+        .unwrap();
+        assert!(dispatched);
+        let _ = std::fs::remove_file(&path);
+
+        let missing = path.with_file_name("voiceoperator-missing-open-test.txt");
+        assert!(open_path_with(&missing, |_| panic!("missing path must not dispatch")).is_err());
+    }
 }

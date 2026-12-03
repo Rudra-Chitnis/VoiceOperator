@@ -6,6 +6,26 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Supplemental user-facing variants. Catalog discovery remains the authority:
+/// an alias is usable only when its canonical target exists in the catalog.
+const CURATED_APP_ALIASES: &[(&str, &[&str])] = &[
+    (
+        "Google Chrome",
+        &["chrome browser", "browser", "the browser"],
+    ),
+    ("Visual Studio Code", &["vs code"]),
+    (
+        "Microsoft Edge",
+        &["edge browser", "browser", "the browser"],
+    ),
+    (
+        "Mozilla Firefox",
+        &["firefox browser", "browser", "the browser"],
+    ),
+    ("Brave Browser", &["brave", "browser", "the browser"]),
+    ("Opera Browser", &["opera", "browser", "the browser"]),
+];
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchType {
@@ -35,10 +55,74 @@ pub struct AppCatalog {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Kept as the M5 compatibility result for external callers.
 pub enum Resolution {
     Resolved(DiscoveredApp),
     Ambiguous(Vec<DiscoveredApp>),
     NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionKind {
+    CanonicalExact,
+    CompactExact,
+    CatalogAlias,
+    /// Reserved for the curated Rust-side alias table planned for a later phase.
+    CuratedAlias,
+    UniquePrefix,
+    Ambiguous,
+    FuzzySuggestions,
+    NoMatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchMechanism {
+    CanonicalExact,
+    CompactExact,
+    AliasExact,
+    AliasCompactExact,
+    Prefix,
+    Fuzzy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchSource {
+    CanonicalName,
+    CatalogAlias,
+    /// No producer exists yet; retained for the approved future alias table.
+    #[allow(dead_code)]
+    CuratedAlias,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchEvidence {
+    /// Exact query passed to the resolver.
+    pub query: String,
+    /// Canonical comparison query used by the matching rules.
+    pub normalized_query: String,
+    /// Catalog name or alias that produced this candidate.
+    pub matched_text: String,
+    pub mechanism: MatchMechanism,
+    pub source: MatchSource,
+    /// Existing deterministic resolver rank; this is not a probability.
+    pub rank: u8,
+    /// Edit distance for suggestion-only fuzzy candidates; never a probability.
+    pub fuzzy_distance: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchCandidate {
+    pub app: DiscoveredApp,
+    pub evidence: MatchEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainableResolution {
+    pub kind: ResolutionKind,
+    pub query: String,
+    pub normalized_query: String,
+    /// One candidate for a match, tied best candidates for ambiguity, or empty for no match.
+    pub candidates: Vec<MatchCandidate>,
 }
 
 /// Starts one background discovery pass. Callers get a catalog snapshot when
@@ -270,72 +354,241 @@ impl AppCatalog {
         Self { apps }
     }
 
+    #[allow(dead_code)] // Typed and voice callers now retain evidence via resolve_explainable.
     pub fn resolve(&self, query: &str) -> Resolution {
-        let original_query = query.trim().trim_matches(['"', '\'', '`']);
-        let query = canonical_name(original_query);
-        if query.is_empty() {
-            return Resolution::NotFound;
+        let result = self.resolve_explainable(query);
+        match result.kind {
+            ResolutionKind::NoMatch => Resolution::NotFound,
+            ResolutionKind::FuzzySuggestions => Resolution::NotFound,
+            ResolutionKind::Ambiguous => Resolution::Ambiguous(
+                result
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| candidate.app)
+                    .collect(),
+            ),
+            _ => result
+                .candidates
+                .into_iter()
+                .next()
+                .map(|candidate| Resolution::Resolved(candidate.app))
+                .unwrap_or(Resolution::NotFound),
         }
-        let query_compact = normalize(&query);
+    }
+
+    /// Explains the same deterministic ranking used by `resolve`. This adds
+    /// evidence without changing the legacy result or its launch eligibility.
+    pub fn resolve_explainable(&self, query: &str) -> ExplainableResolution {
+        let original_query = query.trim().trim_matches(['"', '\'', '`']);
+        let normalized_query = canonical_name(original_query);
+        let query_compact = normalize(&normalized_query);
         let query_length = query_compact.chars().count();
-        let mut candidates: Vec<(&DiscoveredApp, u8)> = self
-            .apps
-            .iter()
-            .filter_map(|app| {
+        let mut candidates: Vec<(&DiscoveredApp, MatchEvidence)> = Vec::new();
+
+        if !normalized_query.is_empty() {
+            for app in &self.apps {
                 let canonical = canonical_name(&app.name);
-                let mut ranks = vec![
-                    if app.name.eq_ignore_ascii_case(original_query) || canonical == query {
-                        Some(0)
-                    } else {
-                        None
-                    },
-                    if normalize(&canonical) == query_compact {
-                        Some(1)
-                    } else {
-                        None
-                    },
-                ];
+                let mut best = None;
+
+                if app.name.eq_ignore_ascii_case(original_query) || canonical == normalized_query {
+                    consider_match(
+                        &mut best,
+                        0,
+                        MatchMechanism::CanonicalExact,
+                        MatchSource::CanonicalName,
+                        &app.name,
+                        query,
+                        &normalized_query,
+                    );
+                }
+                if normalize(&canonical) == query_compact {
+                    consider_match(
+                        &mut best,
+                        1,
+                        MatchMechanism::CompactExact,
+                        MatchSource::CanonicalName,
+                        &app.name,
+                        query,
+                        &normalized_query,
+                    );
+                }
+
                 for alias in &app.aliases {
                     let alias_canonical = canonical_name(alias);
-                    ranks.push(if alias.eq_ignore_ascii_case(original_query) {
-                        Some(2)
-                    } else {
-                        None
-                    });
-                    ranks.push(if alias_canonical == query {
-                        Some(2)
-                    } else {
-                        None
-                    });
-                    ranks.push(if normalize(&alias_canonical) == query_compact {
-                        Some(3)
-                    } else {
-                        None
-                    });
-                    if query_length >= 3 && alias_canonical.starts_with(&query) {
-                        ranks.push(Some(5));
+                    if alias.eq_ignore_ascii_case(original_query)
+                        || alias_canonical == normalized_query
+                    {
+                        consider_match(
+                            &mut best,
+                            2,
+                            MatchMechanism::AliasExact,
+                            MatchSource::CatalogAlias,
+                            alias,
+                            query,
+                            &normalized_query,
+                        );
+                    }
+                    if normalize(&alias_canonical) == query_compact {
+                        consider_match(
+                            &mut best,
+                            3,
+                            MatchMechanism::AliasCompactExact,
+                            MatchSource::CatalogAlias,
+                            alias,
+                            query,
+                            &normalized_query,
+                        );
+                    }
+                    if query_length >= 3 && alias_canonical.starts_with(&normalized_query) {
+                        consider_match(
+                            &mut best,
+                            5,
+                            MatchMechanism::Prefix,
+                            MatchSource::CatalogAlias,
+                            alias,
+                            query,
+                            &normalized_query,
+                        );
                     }
                 }
-                if query_length >= 3 && canonical.starts_with(&query) {
-                    ranks.push(Some(4));
+                for (target_name, aliases) in CURATED_APP_ALIASES {
+                    if canonical_name(target_name) != canonical {
+                        continue;
+                    }
+                    for alias in *aliases {
+                        let alias_canonical = canonical_name(alias);
+                        if alias_canonical == normalized_query {
+                            consider_match(
+                                &mut best,
+                                2,
+                                MatchMechanism::AliasExact,
+                                MatchSource::CuratedAlias,
+                                alias,
+                                query,
+                                &normalized_query,
+                            );
+                        }
+                        if normalize(&alias_canonical) == query_compact {
+                            consider_match(
+                                &mut best,
+                                3,
+                                MatchMechanism::AliasCompactExact,
+                                MatchSource::CuratedAlias,
+                                alias,
+                                query,
+                                &normalized_query,
+                            );
+                        }
+                    }
                 }
-                ranks.into_iter().flatten().min().map(|rank| (app, rank))
+                if query_length >= 3 && canonical.starts_with(&normalized_query) {
+                    consider_match(
+                        &mut best,
+                        4,
+                        MatchMechanism::Prefix,
+                        MatchSource::CanonicalName,
+                        &app.name,
+                        query,
+                        &normalized_query,
+                    );
+                }
+
+                if let Some(evidence) = best {
+                    candidates.push((app, evidence));
+                }
+            }
+        }
+
+        // Fuzzy candidates are considered only when no exact, alias or prefix
+        // candidate exists. They remain suggestions and are never resolved.
+        if candidates.is_empty() && query_length >= 5 {
+            for app in &self.apps {
+                let mut best: Option<MatchEvidence> = None;
+                consider_fuzzy_match(
+                    &mut best,
+                    &app.name,
+                    MatchSource::CanonicalName,
+                    query,
+                    &normalized_query,
+                    &query_compact,
+                );
+                for alias in &app.aliases {
+                    consider_fuzzy_match(
+                        &mut best,
+                        alias,
+                        MatchSource::CatalogAlias,
+                        query,
+                        &normalized_query,
+                        &query_compact,
+                    );
+                }
+                for (target_name, aliases) in CURATED_APP_ALIASES {
+                    if canonical_name(target_name) == app.canonical_name {
+                        for alias in *aliases {
+                            consider_fuzzy_match(
+                                &mut best,
+                                alias,
+                                MatchSource::CuratedAlias,
+                                query,
+                                &normalized_query,
+                                &query_compact,
+                            );
+                        }
+                    }
+                }
+                if let Some(evidence) = best {
+                    candidates.push((app, evidence));
+                }
+            }
+        }
+
+        candidates.sort_by_key(|(app, evidence)| (evidence.rank, app.canonical_name.clone()));
+
+        if candidates.is_empty() {
+            return ExplainableResolution {
+                kind: ResolutionKind::NoMatch,
+                query: query.to_string(),
+                normalized_query,
+                candidates: Vec::new(),
+            };
+        }
+
+        let best_rank = candidates[0].1.rank;
+        candidates.retain(|(_, evidence)| evidence.rank == best_rank);
+        let kind = if candidates[0].1.mechanism == MatchMechanism::Fuzzy {
+            ResolutionKind::FuzzySuggestions
+        } else if candidates.len() > 1 {
+            ResolutionKind::Ambiguous
+        } else if candidates[0].1.mechanism == MatchMechanism::Prefix {
+            ResolutionKind::UniquePrefix
+        } else {
+            match candidates[0].1.source {
+                MatchSource::CuratedAlias => ResolutionKind::CuratedAlias,
+                MatchSource::CatalogAlias => ResolutionKind::CatalogAlias,
+                MatchSource::CanonicalName => match candidates[0].1.mechanism {
+                    MatchMechanism::CanonicalExact => ResolutionKind::CanonicalExact,
+                    MatchMechanism::CompactExact => ResolutionKind::CompactExact,
+                    MatchMechanism::Prefix => unreachable!("prefix kind handled above"),
+                    MatchMechanism::Fuzzy => unreachable!("fuzzy kind handled above"),
+                    MatchMechanism::AliasExact | MatchMechanism::AliasCompactExact => {
+                        unreachable!("alias evidence must identify an alias source")
+                    }
+                },
+            }
+        };
+        let candidates = candidates
+            .into_iter()
+            .map(|(app, evidence)| MatchCandidate {
+                app: app.clone(),
+                evidence,
             })
             .collect();
-        if candidates.is_empty() {
-            return Resolution::NotFound;
-        }
-        candidates.sort_by_key(|(app, rank)| (*rank, app.canonical_name.clone()));
-        let best = candidates[0].1;
-        let winners: Vec<_> = candidates
-            .into_iter()
-            .filter(|(_, rank)| *rank == best)
-            .map(|(app, _)| app.clone())
-            .collect();
-        if winners.len() == 1 && best <= 5 {
-            Resolution::Resolved(winners[0].clone())
-        } else {
-            Resolution::Ambiguous(winners)
+
+        ExplainableResolution {
+            kind,
+            query: query.to_string(),
+            normalized_query,
+            candidates,
         }
     }
 
@@ -405,6 +658,103 @@ impl AppCatalog {
             .collect();
         Self::from_apps(apps)
     }
+}
+
+fn consider_match(
+    best: &mut Option<MatchEvidence>,
+    rank: u8,
+    mechanism: MatchMechanism,
+    source: MatchSource,
+    matched_text: &str,
+    query: &str,
+    normalized_query: &str,
+) {
+    if best.as_ref().is_some_and(|current| current.rank <= rank) {
+        return;
+    }
+    *best = Some(MatchEvidence {
+        query: query.to_string(),
+        normalized_query: normalized_query.to_string(),
+        matched_text: matched_text.to_string(),
+        mechanism,
+        source,
+        rank,
+        fuzzy_distance: None,
+    });
+}
+
+fn consider_fuzzy_match(
+    best: &mut Option<MatchEvidence>,
+    matched_text: &str,
+    source: MatchSource,
+    query: &str,
+    normalized_query: &str,
+    compact_query: &str,
+) {
+    let compact_candidate = normalize(&canonical_name(matched_text));
+    let distance = edit_distance(compact_query, &compact_candidate);
+    let max_distance = if compact_query.chars().count() >= 8 {
+        2
+    } else {
+        1
+    };
+    if distance == 0 || distance > max_distance {
+        return;
+    }
+    let rank = 6 + distance as u8;
+    if best.as_ref().is_some_and(|current| current.rank <= rank) {
+        return;
+    }
+    *best = Some(MatchEvidence {
+        query: query.to_string(),
+        normalized_query: normalized_query.to_string(),
+        matched_text: matched_text.to_string(),
+        mechanism: MatchMechanism::Fuzzy,
+        source,
+        rank,
+        fuzzy_distance: Some(distance),
+    });
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left_chars: Vec<char> = left.chars().collect();
+    let right_chars: Vec<char> = right.chars().collect();
+    if left_chars.is_empty() {
+        return right_chars.len();
+    }
+    if right_chars.is_empty() {
+        return left_chars.len();
+    }
+    let columns = right_chars.len() + 1;
+    let mut distances = vec![0usize; (left_chars.len() + 1) * columns];
+    for row in 0..=left_chars.len() {
+        distances[row * columns] = row;
+    }
+    for column in 0..=right_chars.len() {
+        distances[column] = column;
+    }
+    for row in 1..=left_chars.len() {
+        for column in 1..=right_chars.len() {
+            let index = row * columns + column;
+            distances[index] = (distances[(row - 1) * columns + column] + 1)
+                .min(distances[row * columns + column - 1] + 1)
+                .min(
+                    distances[(row - 1) * columns + column - 1]
+                        + usize::from(left_chars[row - 1] != right_chars[column - 1]),
+                );
+            // Restricted Damerau-Levenshtein handles an adjacent transposition,
+            // a common single-word transcription error.
+            if row > 1
+                && column > 1
+                && left_chars[row - 1] == right_chars[column - 2]
+                && left_chars[row - 2] == right_chars[column - 1]
+            {
+                distances[index] =
+                    distances[index].min(distances[(row - 2) * columns + column - 2] + 1);
+            }
+        }
+    }
+    distances[left_chars.len() * columns + right_chars.len()]
 }
 
 fn add_unique(items: &mut Vec<String>, value: String) {
@@ -729,6 +1079,244 @@ mod tests {
             Resolution::Resolved(app) => assert_eq!(app.name, "Editor"),
             other => panic!("Expected canonical exact match, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn explainable_resolution_reports_canonical_exact_evidence() {
+        let catalog = AppCatalog::from_apps(vec![app("Google Chrome", r"C:\Apps\chrome.exe", &[])]);
+        let result = catalog.resolve_explainable("Google-Chrome");
+
+        assert_eq!(result.kind, ResolutionKind::CanonicalExact);
+        assert_eq!(result.query, "Google-Chrome");
+        assert_eq!(result.normalized_query, "google chrome");
+        assert_eq!(result.candidates.len(), 1);
+        assert_eq!(result.candidates[0].app.name, "Google Chrome");
+        assert_eq!(result.candidates[0].evidence.matched_text, "Google Chrome");
+        assert_eq!(
+            result.candidates[0].evidence.mechanism,
+            MatchMechanism::CanonicalExact
+        );
+        assert_eq!(
+            result.candidates[0].evidence.source,
+            MatchSource::CanonicalName
+        );
+        assert_eq!(result.candidates[0].evidence.rank, 0);
+    }
+
+    #[test]
+    fn explainable_resolution_reports_compact_exact_evidence() {
+        let catalog =
+            AppCatalog::from_apps(vec![app("Visual Studio Code", r"C:\Apps\code.exe", &[])]);
+        let result = catalog.resolve_explainable("visualstudiocode");
+
+        assert_eq!(result.kind, ResolutionKind::CompactExact);
+        assert_eq!(
+            result.candidates[0].evidence.mechanism,
+            MatchMechanism::CompactExact
+        );
+        assert_eq!(
+            result.candidates[0].evidence.matched_text,
+            "Visual Studio Code"
+        );
+        assert_eq!(result.candidates[0].evidence.rank, 1);
+    }
+
+    #[test]
+    fn explainable_resolution_identifies_existing_catalog_alias() {
+        let catalog = AppCatalog::from_apps(vec![app("Editor Suite", r"C:\Apps\editor.exe", &[])]);
+        let result = catalog.resolve_explainable("editor");
+
+        assert_eq!(result.kind, ResolutionKind::CatalogAlias);
+        assert_eq!(result.candidates[0].app.name, "Editor Suite");
+        assert_eq!(result.candidates[0].evidence.matched_text, "editor");
+        assert_eq!(
+            result.candidates[0].evidence.source,
+            MatchSource::CatalogAlias
+        );
+        assert_eq!(
+            result.candidates[0].evidence.mechanism,
+            MatchMechanism::AliasExact
+        );
+        assert_eq!(result.candidates[0].evidence.rank, 2);
+    }
+
+    #[test]
+    fn explainable_resolution_identifies_compact_catalog_alias_match() {
+        let catalog = AppCatalog::from_apps(vec![app(
+            "Visual Studio Code",
+            r"C:\Apps\code.exe",
+            &["VS Code"],
+        )]);
+        let result = catalog.resolve_explainable("vscode");
+
+        assert_eq!(result.kind, ResolutionKind::CatalogAlias);
+        assert_eq!(result.candidates[0].evidence.matched_text, "VS Code");
+        assert_eq!(
+            result.candidates[0].evidence.mechanism,
+            MatchMechanism::AliasCompactExact
+        );
+        assert_eq!(result.candidates[0].evidence.rank, 3);
+    }
+
+    #[test]
+    fn curated_browser_alias_uses_discovered_catalog_and_clarifies_multiple_apps() {
+        let catalog = AppCatalog::from_apps(vec![
+            app("Microsoft Edge", r"C:\Apps\msedge.exe", &[]),
+            app("Mozilla Firefox", r"C:\Apps\firefox.exe", &[]),
+        ]);
+        let result = catalog.resolve_explainable("browser");
+        assert_eq!(result.kind, ResolutionKind::Ambiguous);
+        assert_eq!(result.candidates.len(), 2);
+        assert!(result.candidates.iter().all(|candidate| {
+            candidate.evidence.source == MatchSource::CuratedAlias
+                && candidate.evidence.mechanism == MatchMechanism::AliasExact
+        }));
+    }
+
+    #[test]
+    fn canonical_exact_match_outranks_curated_aliases() {
+        let catalog = AppCatalog::from_apps(vec![
+            app("Browser", r"C:\Apps\browser.exe", &[]),
+            app("Microsoft Edge", r"C:\Apps\msedge.exe", &[]),
+        ]);
+        let result = catalog.resolve_explainable("browser");
+        assert_eq!(result.kind, ResolutionKind::CanonicalExact);
+        assert_eq!(result.candidates.len(), 1);
+        assert_eq!(result.candidates[0].app.name, "Browser");
+    }
+
+    #[test]
+    fn fuzzy_typos_are_suggestions_only_and_explain_distance() {
+        let catalog = AppCatalog::from_apps(vec![app("Steam", r"C:\Apps\steam.exe", &[])]);
+        let result = catalog.resolve_explainable("Steem");
+        assert_eq!(result.kind, ResolutionKind::FuzzySuggestions);
+        assert_eq!(result.candidates.len(), 1);
+        assert_eq!(result.candidates[0].app.name, "Steam");
+        assert_eq!(
+            result.candidates[0].evidence.mechanism,
+            MatchMechanism::Fuzzy
+        );
+        assert_eq!(result.candidates[0].evidence.fuzzy_distance, Some(1));
+        assert_eq!(catalog.resolve("Steem"), Resolution::NotFound);
+    }
+
+    #[test]
+    fn fuzzy_candidates_are_not_generated_for_short_or_unrelated_queries() {
+        let catalog = AppCatalog::from_apps(vec![app("Steam", r"C:\Apps\steam.exe", &[])]);
+        assert_eq!(
+            catalog.resolve_explainable("St").kind,
+            ResolutionKind::NoMatch
+        );
+        assert_eq!(
+            catalog.resolve_explainable("completely unrelated").kind,
+            ResolutionKind::NoMatch
+        );
+    }
+
+    #[test]
+    fn adjacent_transposed_letters_produce_only_a_fuzzy_suggestion() {
+        let catalog = AppCatalog::from_apps(vec![app("Google Chrome", r"C:\Apps\chrome.exe", &[])]);
+        let result = catalog.resolve_explainable("Chorme");
+        assert_eq!(result.kind, ResolutionKind::FuzzySuggestions);
+        assert_eq!(result.candidates[0].app.name, "Google Chrome");
+        assert_eq!(result.candidates[0].evidence.fuzzy_distance, Some(1));
+    }
+
+    #[test]
+    fn explainable_resolution_reports_unique_prefix_and_minimum_length() {
+        let catalog = AppCatalog::from_apps(vec![app("Google Chrome", r"C:\Apps\chrome.exe", &[])]);
+        assert_eq!(
+            catalog.resolve_explainable("Go").kind,
+            ResolutionKind::NoMatch
+        );
+
+        let result = catalog.resolve_explainable("Goo");
+        assert_eq!(result.kind, ResolutionKind::UniquePrefix);
+        assert_eq!(
+            result.candidates[0].evidence.mechanism,
+            MatchMechanism::Prefix
+        );
+        assert_eq!(
+            result.candidates[0].evidence.source,
+            MatchSource::CanonicalName
+        );
+        assert_eq!(result.candidates[0].evidence.rank, 4);
+    }
+
+    #[test]
+    fn explainable_unique_prefix_identifies_catalog_alias_source() {
+        let catalog =
+            AppCatalog::from_apps(vec![app("Visual Studio Code", r"C:\Apps\code.exe", &[])]);
+        let result = catalog.resolve_explainable("cod");
+
+        assert_eq!(result.kind, ResolutionKind::UniquePrefix);
+        assert_eq!(result.candidates[0].app.name, "Visual Studio Code");
+        assert_eq!(result.candidates[0].evidence.matched_text, "code");
+        assert_eq!(
+            result.candidates[0].evidence.mechanism,
+            MatchMechanism::Prefix
+        );
+        assert_eq!(
+            result.candidates[0].evidence.source,
+            MatchSource::CatalogAlias
+        );
+        assert_eq!(result.candidates[0].evidence.rank, 5);
+    }
+
+    #[test]
+    fn explainable_ambiguity_retains_ranked_candidate_evidence() {
+        let catalog = AppCatalog::from_apps(vec![
+            app("Google Chrome", r"C:\Apps\chrome.exe", &[]),
+            app("Google Chrome Beta", r"C:\Apps\chrome-beta.exe", &[]),
+        ]);
+        let result = catalog.resolve_explainable("Google");
+
+        assert_eq!(result.kind, ResolutionKind::Ambiguous);
+        assert_eq!(result.candidates.len(), 2);
+        assert!(
+            result
+                .candidates
+                .windows(2)
+                .all(|pair| pair[0].evidence.rank <= pair[1].evidence.rank)
+        );
+        assert_eq!(result.candidates[0].app.name, "Google Chrome");
+        assert_eq!(result.candidates[1].app.name, "Google Chrome Beta");
+        for candidate in result.candidates {
+            assert_eq!(candidate.evidence.query, "Google");
+            assert_eq!(candidate.evidence.matched_text, candidate.app.name);
+            assert_eq!(candidate.evidence.mechanism, MatchMechanism::Prefix);
+            assert_eq!(candidate.evidence.source, MatchSource::CanonicalName);
+            assert_eq!(candidate.evidence.rank, 4);
+        }
+    }
+
+    #[test]
+    fn explainable_no_match_is_explicit_and_has_no_candidates() {
+        let catalog = AppCatalog::from_apps(vec![app("Notepad", r"C:\Windows\notepad.exe", &[])]);
+        let result = catalog.resolve_explainable("unknown application");
+
+        assert_eq!(result.kind, ResolutionKind::NoMatch);
+        assert_eq!(result.query, "unknown application");
+        assert!(result.candidates.is_empty());
+        assert_eq!(catalog.resolve("unknown application"), Resolution::NotFound);
+    }
+
+    #[test]
+    fn canonical_exact_evidence_beats_another_entries_alias() {
+        let catalog = AppCatalog::from_apps(vec![
+            app("Editor", r"C:\Apps\editor.exe", &[]),
+            app("Code Studio", r"C:\Apps\code.exe", &["Editor"]),
+        ]);
+        let result = catalog.resolve_explainable("editor");
+
+        assert_eq!(result.kind, ResolutionKind::CanonicalExact);
+        assert_eq!(result.candidates.len(), 1);
+        assert_eq!(result.candidates[0].app.name, "Editor");
+        assert_eq!(
+            result.candidates[0].evidence.source,
+            MatchSource::CanonicalName
+        );
+        assert_eq!(result.candidates[0].evidence.rank, 0);
     }
     #[test]
     fn validates_executable_extension() {

@@ -2,13 +2,22 @@ use crate::discovery::DiscoveredApp;
 
 #[derive(Debug)]
 pub enum Intent {
-    LaunchApplication { application: Application },
+    LaunchApplication {
+        application: Application,
+    },
 
-    LaunchDiscoveredApp { app: DiscoveredApp },
+    LaunchDiscoveredApp {
+        app: DiscoveredApp,
+    },
 
-    SearchFiles { query: String },
+    SearchFiles {
+        query: String,
+        extensions: Vec<String>,
+    },
 
-    OpenPath { path: String },
+    OpenPath {
+        path: String,
+    },
 
     ReopenLastPath,
 
